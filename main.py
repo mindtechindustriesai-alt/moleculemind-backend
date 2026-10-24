@@ -5,6 +5,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
+from datetime import datetime
 import uvicorn
 
 # ============================================================
@@ -162,7 +163,7 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy"}
+    return {"status": "healthy", "timestamp": datetime.now().isoformat()}
 
 @app.get("/api/quantum/status")
 async def quantum_status():
@@ -203,6 +204,46 @@ async def predict_binding(request: PredictRequest):
             "patent": QUANTUM_BADGE["patent"]
         }
     )
+
+# ============================================================
+# ENTANGLEGUARD INTEGRATION — CHSH HANDSHAKE
+# ============================================================
+@app.get("/api/v1/verify/chsh")
+async def verify_chsh():
+    """
+    Deterministic Quantum Trust Handshake endpoint for EntangleGuard SDK.
+    Returns the immutable IBM Kingston attestation.
+    """
+    return {
+        "S": QUANTUM_BADGE["chsh_s"],
+        "backend": "ibm_kingston",
+        "job_id": QUANTUM_BADGE["ibm_job_id"],
+        "status": "CONFIRMED",
+        "patent": QUANTUM_BADGE["patent"],
+        "hardware_verified": True,
+        "quantum_max": QUANTUM_BADGE["quantum_max"],
+        "classical_limit": QUANTUM_BADGE["classical_limit"],
+        "app": "moleculemind-backend",
+        "timestamp": datetime.now().isoformat()
+    }
+
+# ============================================================
+# MQOS APP STATUS — HEALTH CHECK FOR DASHBOARD
+# ============================================================
+@app.get("/api/v1/apps/moleculemind/status")
+async def app_status():
+    """
+    Health check endpoint for the MQOS Tererai dashboard.
+    """
+    return {
+        "app": "moleculemind-backend",
+        "status": "operational",
+        "version": "1.0.0",
+        "quantum_badge": f"CHSH S={QUANTUM_BADGE['chsh_s']:.2f}",
+        "patent": QUANTUM_BADGE["patent"],
+        "ibm_job_id": QUANTUM_BADGE["ibm_job_id"],
+        "timestamp": datetime.now().isoformat()
+    }
 
 # ============================================================
 # RUN THE APP
