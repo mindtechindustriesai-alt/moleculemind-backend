@@ -1,19 +1,12 @@
 """
-TENSORA / MoleculeMind backend — staged scientific upgrade.
+TENSORA / MoleculeMind backend — 2.0.1 (honest-science repair).
 
-Compatibility:
-- Retains GET /, GET /health, GET /api/quantum/status, GET /api/library
-- Retains POST /api/predict and its legacy field names.
-- Retains GET /api/v1/verify/chsh and GET /api/v1/apps/moleculemind/status,
-  but reports NOT_VERIFIED rather than fabricating a hardware attestation.
-
-Scientific boundaries:
-- RDKit validates and describes ligand SMILES.
-- Morgan fingerprints + Tanimoto are chemical similarity, NOT binding affinity.
-- AutoDock Vina scores are docking scores, NOT experimental binding free energies.
-- No MPS/tensor-network or quantum-hardware result is claimed by this release.
+Changes vs 2.0.0:
+- ResearchChatRequest.history is now typed ChatMessage (fixes Luvuno 422).
+- Adds POST /api/v1/chemistry/render   → RDKit SVG (2D).
+- Adds POST /api/v1/chemistry/conformer → RDKit ETKDG 3D SDF (for 3Dmol.js).
+- No fabricated quantum or MPS values. NOT_VERIFIED is the truth.
 """
-
 from __future__ import annotations
 
 import os
@@ -28,17 +21,16 @@ from typing import Any, Optional
 import httpx
 from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, ConfigDict
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
 
 try:
     from rdkit import Chem
-    from rdkit.Chem import Descriptors, rdMolDescriptors, rdFingerprintGenerator
+    from rdkit.Chem import Descriptors, rdMolDescriptors, rdFingerprintGenerator, AllChem
+    from rdkit.Chem.Draw import rdMolDraw2D
     RDKIT_AVAILABLE = True
-except Exception:  # startup remains diagnosable if native dependency fails
-    Chem = None
-    Descriptors = None
-    rdMolDescriptors = None
-    rdFingerprintGenerator = None
+except Exception:
+    Chem = Descriptors = rdMolDescriptors = rdFingerprintGenerator = AllChem = rdMolDraw2D = None
     RDKIT_AVAILABLE = False
 
 try:
@@ -51,7 +43,7 @@ except Exception:
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("tensora")
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 APP_NAME = "TENSORA Molecular Research API"
 UTC = timezone.utc
 
@@ -60,18 +52,13 @@ app = FastAPI(
     description=(
         "Molecular research API with RDKit chemistry validation and optional "
         "AutoDock Vina docking. Similarity, docking scores, and experimental "
-        "binding measurements are kept distinct."
+        "binding measurements are kept distinct. Quantum verification is "
+        "NOT_VERIFIED until a real hardware job record exists."
     ),
     version=APP_VERSION,
-    docs_url="/docs",
-    redoc_url="/redoc",
 )
 
-allowed_origins = [
-    origin.strip()
-    for origin in os.getenv("CORS_ORIGINS", "*").split(",")
-    if origin.strip()
-]
+allowed_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins or ["*"],
@@ -80,8 +67,6 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-API-Key"],
 )
 
-# Retained as a catalogue for compatibility. Catalogue entries are not
-# validated clinical recommendations or evidence of target-specific activity.
 DRUG_LIBRARY = [
     {"name": "Aspirin", "smiles": "CC(=O)OC1=CC=CC=C1C(=O)O"},
     {"name": "Metformin", "smiles": "CN(C)C(=N)N=C(N)N"},
@@ -104,14 +89,21 @@ DRUG_LIBRARY = [
 ]
 
 class LegacyPredictRequest(BaseModel):
-    # The original frontend calls these target_smiles and drug_smiles.
-    # Both are treated as chemical structures; a protein sequence is NOT SMILES.
     target_smiles: str = Field(min_length=1, max_length=20000)
     drug_smiles: str = Field(min_length=1, max_length=20000)
 
 class LigandRequest(BaseModel):
     smiles: str = Field(min_length=1, max_length=20000)
     include_canonical_smiles: bool = True
+
+class RenderRequest(BaseModel):
+    smiles: str = Field(min_length=1, max_length=20000)
+    width: int = Field(default=400, ge=100, le=2000)
+    height: int = Field(default=300, ge=100, le=2000)
+
+class ConformerRequest(BaseModel):
+    smiles: str = Field(min_length=1, max_length=20000)
+    add_hydrogens: bool = True
 
 class DockingRequest(BaseModel):
     receptor_pdbqt: str = Field(min_length=100, max_length=5_000_000)
@@ -126,9 +118,13 @@ class DockingRequest(BaseModel):
     num_modes: int = Field(default=9, ge=1, le=20)
     cpu: int = Field(default=1, ge=1, le=8)
 
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
 class ResearchChatRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=12000)
-    history: list[dict[str, str]] = Field(default_factory=list)
+    history: list[ChatMessage] = Field(default_factory=list)
     system_prompt: Optional[str] = None
 
 def utc_now() -> str:
@@ -141,10 +137,7 @@ async def require_api_key(x_api_key: Optional[str] = Header(default=None)):
 
 def require_rdkit():
     if not RDKIT_AVAILABLE:
-        raise HTTPException(
-            status_code=503,
-            detail="RDKit is unavailable. Check the deployment build logs and requirements.",
-        )
+        raise HTTPException(status_code=503, detail="RDKit is unavailable.")
 
 def parse_smiles(smiles: str):
     require_rdkit()
@@ -195,14 +188,19 @@ async def root():
             "mps_tensor_network": "not_implemented",
             "quantum_hardware_verification": "not_configured",
         },
+        "honesty_tiers": {
+            "LIVE_MEASURED": ["/health", "/api/library", "/api/predict", "/api/v1/chemistry/ligand",
+                              "/api/v1/chemistry/render", "/api/v1/chemistry/conformer",
+                              "/api/v1/proteins/{pdb_id}", "/api/v1/docking"],
+            "LIVE_GATEWAY": ["/api/v1/research/chat"],
+            "NOT_VERIFIED": ["/api/quantum/status", "/api/v1/verify/chsh"],
+            "NOT_IMPLEMENTED": ["mps_tensor_network"],
+        },
         "legacy_endpoints": ["/health", "/api/quantum/status", "/api/library", "/api/predict"],
         "v1_endpoints": [
-            "/api/v1/chemistry/ligand",
-            "/api/v1/proteins/{pdb_id}",
-            "/api/v1/docking",
-            "/api/v1/verify/chsh",
-            "/api/v1/apps/moleculemind/status",
-            "/api/v1/research/chat",
+            "/api/v1/chemistry/ligand", "/api/v1/chemistry/render", "/api/v1/chemistry/conformer",
+            "/api/v1/proteins/{pdb_id}", "/api/v1/docking", "/api/v1/verify/chsh",
+            "/api/v1/apps/moleculemind/status", "/api/v1/research/chat",
         ],
         "timestamp": utc_now(),
     }
@@ -219,7 +217,6 @@ async def health():
 
 @app.get("/api/quantum/status")
 async def quantum_status():
-    # Keep the old route but remove unsupported fixed hardware assertions.
     return {
         "status": "NOT_VERIFIED",
         "chsh_s": None,
@@ -238,13 +235,6 @@ async def get_library():
 
 @app.post("/api/predict", dependencies=[Depends(require_api_key)])
 async def legacy_predict(request: LegacyPredictRequest):
-    """
-    Compatibility endpoint for the existing frontend.
-
-    `mps_overlap` is retained as a deprecated field name but now carries
-    Morgan-fingerprint Tanimoto similarity. `binding_energy` is null because
-    similarity cannot be converted into a physical binding free energy.
-    """
     similarity = fingerprint_similarity(request.target_smiles, request.drug_smiles)
     return {
         "target_smiles": request.target_smiles,
@@ -252,8 +242,8 @@ async def legacy_predict(request: LegacyPredictRequest):
         "mps_overlap": round(similarity, 4),
         "binding_energy": None,
         "interpretation": (
-            "Chemical fingerprint similarity only. This is not target–ligand "
-            "binding affinity, docking, an MPS overlap, or a measured ΔG."
+            "Chemical fingerprint similarity only. This is not target-ligand "
+            "binding affinity, docking, an MPS overlap, or a measured delta-G."
         ),
         "quantum_verification": {
             "status": "NOT_VERIFIED",
@@ -275,6 +265,35 @@ async def legacy_predict(request: LegacyPredictRequest):
 async def validate_ligand(request: LigandRequest):
     return molecule_report(request.smiles, request.include_canonical_smiles)
 
+@app.post("/api/v1/chemistry/render", dependencies=[Depends(require_api_key)])
+async def render_2d(request: RenderRequest):
+    """RDKit 2D depiction as SVG. Real chemistry, not decorative circles."""
+    mol = parse_smiles(request.smiles)
+    drawer = rdMolDraw2D.MolDraw2DSVG(request.width, request.height)
+    rdMolDraw2D.PrepareAndDrawMolecule(drawer, mol)
+    drawer.FinishDrawing()
+    svg = drawer.GetDrawingText()
+    return Response(content=svg, media_type="image/svg+xml")
+
+@app.post("/api/v1/chemistry/conformer", dependencies=[Depends(require_api_key)])
+async def render_conformer(request: ConformerRequest):
+    """RDKit ETKDG 3D conformer as SDF, for 3Dmol.js."""
+    mol = Chem.MolFromSmiles(request.smiles)
+    if mol is None:
+        raise HTTPException(422, "Invalid SMILES.")
+    if request.add_hydrogens:
+        mol = Chem.AddHs(mol)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = 0xC0FFEE
+    if AllChem.EmbedMolecule(mol, params) != 0:
+        raise HTTPException(422, "RDKit could not embed a 3D conformer for this structure.")
+    try:
+        AllChem.MMFFOptimizeMolecule(mol)
+    except Exception:
+        logger.warning("MMFF optimization skipped")
+    sdf = Chem.MolToMolBlock(mol)
+    return Response(content=sdf, media_type="chemical/x-mdl-molfile")
+
 @app.get("/api/v1/proteins/{pdb_id}", dependencies=[Depends(require_api_key)])
 async def get_protein_record(pdb_id: str):
     pdb_id = pdb_id.strip().upper()
@@ -294,33 +313,21 @@ async def get_protein_record(pdb_id: str):
         logger.warning("RCSB request failed: %s", exc)
         raise HTTPException(status_code=502, detail="RCSB PDB service could not be reached.")
     struct = data.get("struct", {})
-    title = struct.get("title")
     return {
         "pdb_id": pdb_id,
-        "title": title,
+        "title": struct.get("title"),
         "source": "RCSB Protein Data Bank",
         "record_url": url,
         "structure_download_url": f"https://files.rcsb.org/download/{pdb_id}.pdb",
         "experimental_method": data.get("exptl", [{}])[0].get("method") if data.get("exptl") else None,
         "release_date": data.get("rcsb_accession_info", {}).get("initial_release_date"),
-        "note": (
-            "Metadata only. A PDB structure must be reviewed, cleaned, protonated, "
-            "and prepared as receptor PDBQT before docking."
-        ),
+        "note": "Metadata only. A PDB structure must be prepared as receptor PDBQT before docking.",
     }
 
 @app.post("/api/v1/docking", dependencies=[Depends(require_api_key)])
 async def run_docking(request: DockingRequest):
-    """
-    Run an AutoDock Vina calculation using pre-prepared PDBQT files.
-    The receptor and ligand preparation workflow is intentionally explicit:
-    raw PDB/SMILES are not silently treated as prepared PDBQT.
-    """
     if not VINA_AVAILABLE:
-        raise HTTPException(
-            status_code=503,
-            detail="AutoDock Vina is not installed in this deployment. Install the pinned vina dependency and redeploy.",
-        )
+        raise HTTPException(status_code=503, detail="AutoDock Vina is not installed in this deployment.")
     with tempfile.TemporaryDirectory(prefix="tensora_") as tmp:
         tmpdir = Path(tmp)
         receptor_file = tmpdir / "receptor.pdbqt"
@@ -337,12 +344,8 @@ async def run_docking(request: DockingRequest):
             )
             engine.dock(exhaustiveness=request.exhaustiveness, n_poses=request.num_modes)
             energies = engine.energies(n_poses=request.num_modes)
-            scores = []
-            for index, row in enumerate(energies):
-                scores.append({
-                    "pose": index + 1,
-                    "vina_score_kcal_mol": round(float(row[0]), 3),
-                })
+            scores = [{"pose": i + 1, "vina_score_kcal_mol": round(float(row[0]), 3)}
+                      for i, row in enumerate(energies)]
         except Exception as exc:
             logger.exception("Vina docking failed")
             raise HTTPException(status_code=422, detail=f"AutoDock Vina could not complete docking: {str(exc)[:500]}")
@@ -371,7 +374,6 @@ async def run_docking(request: DockingRequest):
 
 @app.get("/api/v1/verify/chsh")
 async def verify_chsh():
-    # Compatible route; it must never claim CONFIRMED without a real run record.
     return {
         "S": None,
         "backend": None,
@@ -403,13 +405,10 @@ async def app_status():
 async def research_chat(request: ResearchChatRequest):
     gateway = os.getenv("MINDTECH_GATEWAY_URL", "").strip().rstrip("/")
     if not gateway:
-        raise HTTPException(
-            status_code=503,
-            detail="MINDTECH_GATEWAY_URL is not configured. Set it to the MindTech Intelligence Gateway base URL.",
-        )
+        raise HTTPException(status_code=503, detail="MINDTECH_GATEWAY_URL is not configured.")
     payload = {
         "prompt": request.prompt,
-        "history": request.history[-12:],
+        "history": [{"role": m.role, "content": m.content} for m in request.history[-12:]],
         "system_prompt": request.system_prompt or (
             "You are Luvuno, the research assistant for TENSORA. "
             "Separate established evidence, computational predictions, and hypotheses. "
@@ -426,7 +425,7 @@ async def research_chat(request: ResearchChatRequest):
             response.raise_for_status()
             return {"gateway": "MindTech Intelligence Gateway", "result": response.json()}
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=f"MindTech Gateway returned HTTP {exc.response.status_code}.")
+        raise HTTPException(status_code=502, detail=f"MindTech Gateway returned HTTP {exc.response.status_code}: {exc.response.text[:300]}")
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="MindTech Intelligence Gateway could not be reached.")
 
