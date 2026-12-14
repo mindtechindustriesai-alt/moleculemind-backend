@@ -1,17 +1,27 @@
 """
-TENSORA / MoleculeMind backend — 2.0.1 (honest-science repair).
+TENSORA / MoleculeMind backend — v2.1.0 (honest-science stack, gateway-aligned).
 
-Changes vs 2.0.0:
-- ResearchChatRequest.history is now typed ChatMessage (fixes Luvuno 422).
-- Adds POST /api/v1/chemistry/render   → RDKit SVG (2D).
-- Adds POST /api/v1/chemistry/conformer → RDKit ETKDG 3D SDF (for 3Dmol.js).
-- No fabricated quantum or MPS values. NOT_VERIFIED is the truth.
+Stack alignment:
+- Gateway: MindTech Intelligence Router v6.1 — POST /api/chat
+- Payload: {prompt, history:[{role,content}], system_prompt}
+- Response: {success, reply, provider, has_live_context, sources, telemetry}
+- telemetry.chsh_s is null; telemetry.quantum_status is "NOT_VERIFIED"
+
+Capabilities (live/measured):
+- RDKit: ligand validation, 2D SVG render, 3D ETKDG conformer
+- AutoDock Vina: docking (requires pre-prepared PDBQT)
+- RCSB PDB: protein metadata lookup
+
+Capabilities (not implemented / not configured):
+- MPS tensor network: not_implemented
+- Quantum hardware verification: not_configured
 """
 from __future__ import annotations
 
 import os
 import re
 import json
+import hashlib
 import logging
 import tempfile
 from pathlib import Path
@@ -43,7 +53,7 @@ except Exception:
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("tensora")
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.1.0"
 APP_NAME = "TENSORA Molecular Research API"
 UTC = timezone.utc
 
@@ -88,22 +98,27 @@ DRUG_LIBRARY = [
     {"name": "Penicillin G", "smiles": "CC1(C)NC2C(O)C(=O)N(C2=O)C1C3=CC=CC=C3"},
 ]
 
+
 class LegacyPredictRequest(BaseModel):
     target_smiles: str = Field(min_length=1, max_length=20000)
     drug_smiles: str = Field(min_length=1, max_length=20000)
 
+
 class LigandRequest(BaseModel):
     smiles: str = Field(min_length=1, max_length=20000)
     include_canonical_smiles: bool = True
+
 
 class RenderRequest(BaseModel):
     smiles: str = Field(min_length=1, max_length=20000)
     width: int = Field(default=400, ge=100, le=2000)
     height: int = Field(default=300, ge=100, le=2000)
 
+
 class ConformerRequest(BaseModel):
     smiles: str = Field(min_length=1, max_length=20000)
     add_hydrogens: bool = True
+
 
 class DockingRequest(BaseModel):
     receptor_pdbqt: str = Field(min_length=100, max_length=5_000_000)
@@ -118,26 +133,32 @@ class DockingRequest(BaseModel):
     num_modes: int = Field(default=9, ge=1, le=20)
     cpu: int = Field(default=1, ge=1, le=8)
 
+
 class ChatMessage(BaseModel):
     role: str
     content: str
+
 
 class ResearchChatRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=12000)
     history: list[ChatMessage] = Field(default_factory=list)
     system_prompt: Optional[str] = None
 
+
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
 
 async def require_api_key(x_api_key: Optional[str] = Header(default=None)):
     expected = os.getenv("TENSORA_API_KEY", "").strip()
     if expected and x_api_key != expected:
         raise HTTPException(status_code=401, detail="A valid X-API-Key header is required.")
 
+
 def require_rdkit():
     if not RDKIT_AVAILABLE:
         raise HTTPException(status_code=503, detail="RDKit is unavailable.")
+
 
 def parse_smiles(smiles: str):
     require_rdkit()
@@ -145,6 +166,7 @@ def parse_smiles(smiles: str):
     if mol is None:
         raise HTTPException(status_code=422, detail="Invalid SMILES. The structure could not be parsed by RDKit.")
     return mol
+
 
 def molecule_report(smiles: str, include_canonical: bool = True) -> dict[str, Any]:
     mol = parse_smiles(smiles)
@@ -167,6 +189,7 @@ def molecule_report(smiles: str, include_canonical: bool = True) -> dict[str, An
         result["canonical_smiles"] = Chem.MolToSmiles(mol, canonical=True)
     return result
 
+
 def fingerprint_similarity(smiles_a: str, smiles_b: str) -> float:
     mol_a = parse_smiles(smiles_a)
     mol_b = parse_smiles(smiles_b)
@@ -175,6 +198,11 @@ def fingerprint_similarity(smiles_a: str, smiles_b: str) -> float:
     fp_b = generator.GetFingerprint(mol_b)
     from rdkit import DataStructs
     return float(DataStructs.TanimotoSimilarity(fp_a, fp_b))
+
+
+def sha256_digest(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
 
 @app.get("/")
 async def root():
@@ -205,6 +233,7 @@ async def root():
         "timestamp": utc_now(),
     }
 
+
 @app.get("/health")
 async def health():
     return {
@@ -214,6 +243,7 @@ async def health():
         "vina_available": VINA_AVAILABLE,
         "timestamp": utc_now(),
     }
+
 
 @app.get("/api/quantum/status")
 async def quantum_status():
@@ -229,9 +259,11 @@ async def quantum_status():
         "timestamp": utc_now(),
     }
 
+
 @app.get("/api/library")
 async def get_library():
     return DRUG_LIBRARY
+
 
 @app.post("/api/predict", dependencies=[Depends(require_api_key)])
 async def legacy_predict(request: LegacyPredictRequest):
@@ -261,23 +293,23 @@ async def legacy_predict(request: LegacyPredictRequest):
         "timestamp": utc_now(),
     }
 
+
 @app.post("/api/v1/chemistry/ligand", dependencies=[Depends(require_api_key)])
 async def validate_ligand(request: LigandRequest):
     return molecule_report(request.smiles, request.include_canonical_smiles)
 
+
 @app.post("/api/v1/chemistry/render", dependencies=[Depends(require_api_key)])
 async def render_2d(request: RenderRequest):
-    """RDKit 2D depiction as SVG. Real chemistry, not decorative circles."""
     mol = parse_smiles(request.smiles)
     drawer = rdMolDraw2D.MolDraw2DSVG(request.width, request.height)
     rdMolDraw2D.PrepareAndDrawMolecule(drawer, mol)
     drawer.FinishDrawing()
-    svg = drawer.GetDrawingText()
-    return Response(content=svg, media_type="image/svg+xml")
+    return Response(content=drawer.GetDrawingText(), media_type="image/svg+xml")
+
 
 @app.post("/api/v1/chemistry/conformer", dependencies=[Depends(require_api_key)])
 async def render_conformer(request: ConformerRequest):
-    """RDKit ETKDG 3D conformer as SDF, for 3Dmol.js."""
     mol = Chem.MolFromSmiles(request.smiles)
     if mol is None:
         raise HTTPException(422, "Invalid SMILES.")
@@ -291,8 +323,8 @@ async def render_conformer(request: ConformerRequest):
         AllChem.MMFFOptimizeMolecule(mol)
     except Exception:
         logger.warning("MMFF optimization skipped")
-    sdf = Chem.MolToMolBlock(mol)
-    return Response(content=sdf, media_type="chemical/x-mdl-molfile")
+    return Response(content=Chem.MolToMolBlock(mol), media_type="chemical/x-mdl-molfile")
+
 
 @app.get("/api/v1/proteins/{pdb_id}", dependencies=[Depends(require_api_key)])
 async def get_protein_record(pdb_id: str):
@@ -323,6 +355,7 @@ async def get_protein_record(pdb_id: str):
         "release_date": data.get("rcsb_accession_info", {}).get("initial_release_date"),
         "note": "Metadata only. A PDB structure must be prepared as receptor PDBQT before docking.",
     }
+
 
 @app.post("/api/v1/docking", dependencies=[Depends(require_api_key)])
 async def run_docking(request: DockingRequest):
@@ -372,6 +405,7 @@ async def run_docking(request: DockingRequest):
         "timestamp": utc_now(),
     }
 
+
 @app.get("/api/v1/verify/chsh")
 async def verify_chsh():
     return {
@@ -388,6 +422,7 @@ async def verify_chsh():
         "timestamp": utc_now(),
     }
 
+
 @app.get("/api/v1/apps/moleculemind/status")
 async def app_status():
     return {
@@ -400,6 +435,7 @@ async def app_status():
         "mps_engine": "NOT_IMPLEMENTED",
         "timestamp": utc_now(),
     }
+
 
 @app.post("/api/v1/research/chat", dependencies=[Depends(require_api_key)])
 async def research_chat(request: ResearchChatRequest):
@@ -423,11 +459,27 @@ async def research_chat(request: ResearchChatRequest):
         async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.post(f"{gateway}/api/chat", json=payload, headers=headers)
             response.raise_for_status()
-            return {"gateway": "MindTech Intelligence Gateway", "result": response.json()}
+            body = response.json()
     except httpx.HTTPStatusError as exc:
         raise HTTPException(status_code=502, detail=f"MindTech Gateway returned HTTP {exc.response.status_code}: {exc.response.text[:300]}")
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="MindTech Intelligence Gateway could not be reached.")
+
+    telemetry = body.get("telemetry", {}) or {}
+    attestation = {
+        "prompt_digest": sha256_digest({"prompt": request.prompt}),
+        "history_turns": len(request.history),
+        "gateway_reply_digest": sha256_digest({"reply": body.get("reply", "")}),
+        "quantum_status": telemetry.get("quantum_status", "NOT_VERIFIED"),
+        "chsh_s": telemetry.get("chsh_s", None),
+        "timestamp": utc_now(),
+    }
+    return {
+        "gateway": "MindTech Intelligence Router v6.1",
+        "result": body,
+        "attestation": attestation,
+    }
+
 
 if __name__ == "__main__":
     import uvicorn
