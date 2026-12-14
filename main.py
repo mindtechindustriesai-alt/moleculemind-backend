@@ -1,53 +1,87 @@
-import os
-import json
-import math
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
-from datetime import datetime
-import uvicorn
+"""
+TENSORA / MoleculeMind backend — staged scientific upgrade.
 
-# ============================================================
-# APP CONFIGURATION
-# ============================================================
+Compatibility:
+- Retains GET /, GET /health, GET /api/quantum/status, GET /api/library
+- Retains POST /api/predict and its legacy field names.
+- Retains GET /api/v1/verify/chsh and GET /api/v1/apps/moleculemind/status,
+  but reports NOT_VERIFIED rather than fabricating a hardware attestation.
+
+Scientific boundaries:
+- RDKit validates and describes ligand SMILES.
+- Morgan fingerprints + Tanimoto are chemical similarity, NOT binding affinity.
+- AutoDock Vina scores are docking scores, NOT experimental binding free energies.
+- No MPS/tensor-network or quantum-hardware result is claimed by this release.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import json
+import logging
+import tempfile
+from pathlib import Path
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+import httpx
+from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, ConfigDict
+
+try:
+    from rdkit import Chem
+    from rdkit.Chem import Descriptors, rdMolDescriptors, rdFingerprintGenerator
+    RDKIT_AVAILABLE = True
+except Exception:  # startup remains diagnosable if native dependency fails
+    Chem = None
+    Descriptors = None
+    rdMolDescriptors = None
+    rdFingerprintGenerator = None
+    RDKIT_AVAILABLE = False
+
+try:
+    from vina import Vina
+    VINA_AVAILABLE = True
+except Exception:
+    Vina = None
+    VINA_AVAILABLE = False
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("tensora")
+
+APP_VERSION = "2.0.0"
+APP_NAME = "TENSORA Molecular Research API"
+UTC = timezone.utc
+
 app = FastAPI(
-    title="MoleculeMind Quantum Drug Discovery",
-    description="Quantum-inspired drug discovery using MPS Tensor Networks",
-    version="1.0.0",
+    title=APP_NAME,
+    description=(
+        "Molecular research API with RDKit chemistry validation and optional "
+        "AutoDock Vina docking. Similarity, docking scores, and experimental "
+        "binding measurements are kept distinct."
+    ),
+    version=APP_VERSION,
     docs_url="/docs",
-    redoc_url="/redoc"
+    redoc_url="/redoc",
 )
 
-# CORS — Allow all origins
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["*"],
+    allow_origins=allowed_origins or ["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
 
-# ============================================================
-# QUANTUM BADGE DATA
-# ============================================================
-QUANTUM_BADGE = {
-    "chsh_s": 2.76,
-    "classical_limit": 2.0,
-    "quantum_max": 2.828,
-    "percent_above_classical": 38.0,
-    "correlation": 0.984,
-    "patent": "SA 2026/05142",
-    "verification_date": "2026-06-25",
-    "ibm_job_id": "d8uhvl4bp3hs738628cg",
-    "ibm_processor": "IBM Kingston (156 qubits)",
-    "text": "CHSH S=2.76 · 38% above classical"
-}
-
-# ============================================================
-# DRUG LIBRARY
-# ============================================================
+# Retained as a catalogue for compatibility. Catalogue entries are not
+# validated clinical recommendations or evidence of target-specific activity.
 DRUG_LIBRARY = [
     {"name": "Aspirin", "smiles": "CC(=O)OC1=CC=CC=C1C(=O)O"},
     {"name": "Metformin", "smiles": "CN(C)C(=N)N=C(N)N"},
@@ -66,192 +100,336 @@ DRUG_LIBRARY = [
     {"name": "Morphine", "smiles": "CN1CC=C2C3=C(C=CC(=C3)O)C1C4C2C(=O)CC4"},
     {"name": "Caffeine", "smiles": "CN1C=NC2=C1C(=O)N(C(=O)N2C)C"},
     {"name": "Vitamin C", "smiles": "OC1=C(OC(C1O)=O)C(O)=C(O)C"},
-    {"name": "Penicillin G", "smiles": "CC1(C)NC2C(O)C(=O)N(C2=O)C1C3=CC=CC=C3"}
+    {"name": "Penicillin G", "smiles": "CC1(C)NC2C(O)C(=O)N(C2=O)C1C3=CC=CC=C3"},
 ]
 
-# ============================================================
-# REQUEST / RESPONSE MODELS
-# ============================================================
-class PredictRequest(BaseModel):
-    target_smiles: str
-    drug_smiles: str
+class LegacyPredictRequest(BaseModel):
+    # The original frontend calls these target_smiles and drug_smiles.
+    # Both are treated as chemical structures; a protein sequence is NOT SMILES.
+    target_smiles: str = Field(min_length=1, max_length=20000)
+    drug_smiles: str = Field(min_length=1, max_length=20000)
 
-class PredictResponse(BaseModel):
-    target_smiles: str
-    drug_smiles: str
-    mps_overlap: float
-    binding_energy: float
-    interpretation: str
-    quantum_verification: Dict[str, Any]
+class LigandRequest(BaseModel):
+    smiles: str = Field(min_length=1, max_length=20000)
+    include_canonical_smiles: bool = True
 
-# ============================================================
-# CORE QUANTUM FUNCTIONS
-# ============================================================
-def tokenize_smiles(smiles: str) -> List[str]:
-    """Tokenize a SMILES string into constituent tokens."""
-    tokens = []
-    i = 0
-    while i < len(smiles):
-        c = smiles[i]
-        if c.isupper():
-            if i + 1 < len(smiles) and smiles[i + 1].islower():
-                tokens.append(c + smiles[i + 1])
-                i += 2
-            else:
-                tokens.append(c)
-                i += 1
-        elif c in "()-=#":
-            tokens.append(c)
-            i += 1
-        elif c.isdigit():
-            tokens.append(c)
-            i += 1
-        else:
-            i += 1
-    return tokens
+class DockingRequest(BaseModel):
+    receptor_pdbqt: str = Field(min_length=100, max_length=5_000_000)
+    ligand_pdbqt: str = Field(min_length=30, max_length=1_000_000)
+    center_x: float
+    center_y: float
+    center_z: float
+    size_x: float = Field(gt=0, le=60)
+    size_y: float = Field(gt=0, le=60)
+    size_z: float = Field(gt=0, le=60)
+    exhaustiveness: int = Field(default=8, ge=1, le=32)
+    num_modes: int = Field(default=9, ge=1, le=20)
+    cpu: int = Field(default=1, ge=1, le=8)
 
-def embed_tokens(tokens: List[str], dim: int = 64) -> List[float]:
-    """Embed tokens into a vector representation using a deterministic hash."""
-    vec = [0.0] * dim
-    for token in tokens:
-        h = 0
-        for ch in token:
-            h = (h * 31 + ord(ch)) % 1000000
-        idx = h % dim
-        vec[idx] += 1.0
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm > 0:
-        vec = [v / norm for v in vec]
-    return vec
+class ResearchChatRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=12000)
+    history: list[dict[str, str]] = Field(default_factory=list)
+    system_prompt: Optional[str] = None
 
-def compute_overlap(vec1: List[float], vec2: List[float]) -> float:
-    """Compute the overlap (cosine similarity) between two vectors."""
-    dot = sum(a * b for a, b in zip(vec1, vec2))
-    return max(0.0, min(1.0, dot))
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat()
 
-def compute_binding_energy(similarity: float) -> float:
-    """Convert similarity to binding energy (ΔG in kcal/mol)."""
-    epsilon = 1e-9
-    dg = -0.593 * math.log(similarity + epsilon)
-    return max(-15.0, min(0.0, dg))
+async def require_api_key(x_api_key: Optional[str] = Header(default=None)):
+    expected = os.getenv("TENSORA_API_KEY", "").strip()
+    if expected and x_api_key != expected:
+        raise HTTPException(status_code=401, detail="A valid X-API-Key header is required.")
 
-def interpret_binding(similarity: float) -> str:
-    """Interpret binding affinity based on similarity."""
-    if similarity > 0.7:
-        return "Strong binding affinity"
-    elif similarity > 0.5:
-        return "Moderate binding affinity"
-    elif similarity > 0.3:
-        return "Weak binding affinity"
-    else:
-        return "No significant binding"
+def require_rdkit():
+    if not RDKIT_AVAILABLE:
+        raise HTTPException(
+            status_code=503,
+            detail="RDKit is unavailable. Check the deployment build logs and requirements.",
+        )
 
-# ============================================================
-# API ENDPOINTS
-# ============================================================
+def parse_smiles(smiles: str):
+    require_rdkit()
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise HTTPException(status_code=422, detail="Invalid SMILES. The structure could not be parsed by RDKit.")
+    return mol
+
+def molecule_report(smiles: str, include_canonical: bool = True) -> dict[str, Any]:
+    mol = parse_smiles(smiles)
+    result: dict[str, Any] = {
+        "valid": True,
+        "input_smiles": smiles,
+        "formula": rdMolDescriptors.CalcMolFormula(mol),
+        "molecular_weight_g_mol": round(Descriptors.MolWt(mol), 4),
+        "exact_mass_da": round(Descriptors.ExactMolWt(mol), 4),
+        "logp": round(Descriptors.MolLogP(mol), 4),
+        "tpsa_angstrom2": round(Descriptors.TPSA(mol), 4),
+        "h_bond_donors": int(Descriptors.NumHDonors(mol)),
+        "h_bond_acceptors": int(Descriptors.NumHAcceptors(mol)),
+        "rotatable_bonds": int(Descriptors.NumRotatableBonds(mol)),
+        "heavy_atom_count": int(mol.GetNumHeavyAtoms()),
+        "formal_charge": int(Chem.GetFormalCharge(mol)),
+        "calculation": "RDKit molecular descriptors",
+    }
+    if include_canonical:
+        result["canonical_smiles"] = Chem.MolToSmiles(mol, canonical=True)
+    return result
+
+def fingerprint_similarity(smiles_a: str, smiles_b: str) -> float:
+    mol_a = parse_smiles(smiles_a)
+    mol_b = parse_smiles(smiles_b)
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    fp_a = generator.GetFingerprint(mol_a)
+    fp_b = generator.GetFingerprint(mol_b)
+    from rdkit import DataStructs
+    return float(DataStructs.TanimotoSimilarity(fp_a, fp_b))
+
 @app.get("/")
 async def root():
     return {
-        "service": "MoleculeMind",
-        "version": "1.0.0",
+        "service": "TENSORA",
+        "version": APP_VERSION,
         "status": "operational",
-        "quantum_badge": QUANTUM_BADGE["text"],
-        "patent": QUANTUM_BADGE["patent"],
-        "ibm_job_id": QUANTUM_BADGE["ibm_job_id"],
-        "endpoints": ["/health", "/api/quantum/status", "/api/library", "/api/predict"]
+        "scientific_capabilities": {
+            "rdkit": RDKIT_AVAILABLE,
+            "autodock_vina": VINA_AVAILABLE,
+            "mps_tensor_network": "not_implemented",
+            "quantum_hardware_verification": "not_configured",
+        },
+        "legacy_endpoints": ["/health", "/api/quantum/status", "/api/library", "/api/predict"],
+        "v1_endpoints": [
+            "/api/v1/chemistry/ligand",
+            "/api/v1/proteins/{pdb_id}",
+            "/api/v1/docking",
+            "/api/v1/verify/chsh",
+            "/api/v1/apps/moleculemind/status",
+            "/api/v1/research/chat",
+        ],
+        "timestamp": utc_now(),
     }
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy", "timestamp": datetime.now().isoformat()}
+    return {
+        "status": "healthy",
+        "version": APP_VERSION,
+        "rdkit_available": RDKIT_AVAILABLE,
+        "vina_available": VINA_AVAILABLE,
+        "timestamp": utc_now(),
+    }
 
 @app.get("/api/quantum/status")
 async def quantum_status():
-    return QUANTUM_BADGE
+    # Keep the old route but remove unsupported fixed hardware assertions.
+    return {
+        "status": "NOT_VERIFIED",
+        "chsh_s": None,
+        "classical_limit": 2.0,
+        "quantum_max": 2.828427,
+        "correlation": None,
+        "hardware_verified": False,
+        "mps_status": "NOT_IMPLEMENTED",
+        "message": "No live CHSH experiment or validated MPS calculation is connected.",
+        "timestamp": utc_now(),
+    }
 
 @app.get("/api/library")
 async def get_library():
     return DRUG_LIBRARY
 
-@app.post("/api/predict", response_model=PredictResponse)
-async def predict_binding(request: PredictRequest):
-    """Predict binding energy using MPS Tensor Network overlap."""
-    if not request.target_smiles or not request.drug_smiles:
-        raise HTTPException(status_code=400, detail="Both target and drug SMILES are required")
-    
-    # Tokenize and embed
-    target_tokens = tokenize_smiles(request.target_smiles)
-    drug_tokens = tokenize_smiles(request.drug_smiles)
-    
-    target_vec = embed_tokens(target_tokens)
-    drug_vec = embed_tokens(drug_tokens)
-    
-    # Compute MPS overlap
-    mps_overlap = compute_overlap(target_vec, drug_vec)
-    binding_energy = compute_binding_energy(mps_overlap)
-    interpretation = interpret_binding(mps_overlap)
-    
-    return PredictResponse(
-        target_smiles=request.target_smiles,
-        drug_smiles=request.drug_smiles,
-        mps_overlap=round(mps_overlap, 4),
-        binding_energy=round(binding_energy, 3),
-        interpretation=interpretation,
-        quantum_verification={
-            "chsh_s": QUANTUM_BADGE["chsh_s"],
-            "correlation": QUANTUM_BADGE["correlation"],
-            "ibm_job_id": QUANTUM_BADGE["ibm_job_id"],
-            "patent": QUANTUM_BADGE["patent"]
-        }
-    )
+@app.post("/api/predict", dependencies=[Depends(require_api_key)])
+async def legacy_predict(request: LegacyPredictRequest):
+    """
+    Compatibility endpoint for the existing frontend.
 
-# ============================================================
-# ENTANGLEGUARD INTEGRATION — CHSH HANDSHAKE
-# ============================================================
+    `mps_overlap` is retained as a deprecated field name but now carries
+    Morgan-fingerprint Tanimoto similarity. `binding_energy` is null because
+    similarity cannot be converted into a physical binding free energy.
+    """
+    similarity = fingerprint_similarity(request.target_smiles, request.drug_smiles)
+    return {
+        "target_smiles": request.target_smiles,
+        "drug_smiles": request.drug_smiles,
+        "mps_overlap": round(similarity, 4),
+        "binding_energy": None,
+        "interpretation": (
+            "Chemical fingerprint similarity only. This is not target–ligand "
+            "binding affinity, docking, an MPS overlap, or a measured ΔG."
+        ),
+        "quantum_verification": {
+            "status": "NOT_VERIFIED",
+            "chsh_s": None,
+            "correlation": None,
+            "ibm_job_id": None,
+            "patent": None,
+            "hardware_verified": False,
+        },
+        "method": "RDKit Morgan fingerprint (radius 2, 2048 bits) + Tanimoto similarity",
+        "deprecated_fields": {
+            "mps_overlap": "Legacy field name; value is chemical fingerprint similarity.",
+            "binding_energy": "Always null unless a scientifically valid energy calculation is added.",
+        },
+        "timestamp": utc_now(),
+    }
+
+@app.post("/api/v1/chemistry/ligand", dependencies=[Depends(require_api_key)])
+async def validate_ligand(request: LigandRequest):
+    return molecule_report(request.smiles, request.include_canonical_smiles)
+
+@app.get("/api/v1/proteins/{pdb_id}", dependencies=[Depends(require_api_key)])
+async def get_protein_record(pdb_id: str):
+    pdb_id = pdb_id.strip().upper()
+    if not re.fullmatch(r"[0-9][A-Z0-9]{3}", pdb_id):
+        raise HTTPException(status_code=422, detail="PDB ID must be a four-character RCSB identifier.")
+    url = f"https://data.rcsb.org/rest/v1/core/entry/{pdb_id}"
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get(url)
+            if response.status_code == 404:
+                raise HTTPException(status_code=404, detail=f"PDB entry {pdb_id} was not found.")
+            response.raise_for_status()
+            data = response.json()
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        logger.warning("RCSB request failed: %s", exc)
+        raise HTTPException(status_code=502, detail="RCSB PDB service could not be reached.")
+    struct = data.get("struct", {})
+    title = struct.get("title")
+    return {
+        "pdb_id": pdb_id,
+        "title": title,
+        "source": "RCSB Protein Data Bank",
+        "record_url": url,
+        "structure_download_url": f"https://files.rcsb.org/download/{pdb_id}.pdb",
+        "experimental_method": data.get("exptl", [{}])[0].get("method") if data.get("exptl") else None,
+        "release_date": data.get("rcsb_accession_info", {}).get("initial_release_date"),
+        "note": (
+            "Metadata only. A PDB structure must be reviewed, cleaned, protonated, "
+            "and prepared as receptor PDBQT before docking."
+        ),
+    }
+
+@app.post("/api/v1/docking", dependencies=[Depends(require_api_key)])
+async def run_docking(request: DockingRequest):
+    """
+    Run an AutoDock Vina calculation using pre-prepared PDBQT files.
+    The receptor and ligand preparation workflow is intentionally explicit:
+    raw PDB/SMILES are not silently treated as prepared PDBQT.
+    """
+    if not VINA_AVAILABLE:
+        raise HTTPException(
+            status_code=503,
+            detail="AutoDock Vina is not installed in this deployment. Install the pinned vina dependency and redeploy.",
+        )
+    with tempfile.TemporaryDirectory(prefix="tensora_") as tmp:
+        tmpdir = Path(tmp)
+        receptor_file = tmpdir / "receptor.pdbqt"
+        ligand_file = tmpdir / "ligand.pdbqt"
+        receptor_file.write_text(request.receptor_pdbqt, encoding="utf-8")
+        ligand_file.write_text(request.ligand_pdbqt, encoding="utf-8")
+        try:
+            engine = Vina(sf_name="vina", cpu=request.cpu, seed=20261214, verbosity=0)
+            engine.set_receptor(str(receptor_file))
+            engine.set_ligand_from_file(str(ligand_file))
+            engine.compute_vina_maps(
+                center=[request.center_x, request.center_y, request.center_z],
+                box_size=[request.size_x, request.size_y, request.size_z],
+            )
+            engine.dock(exhaustiveness=request.exhaustiveness, n_poses=request.num_modes)
+            energies = engine.energies(n_poses=request.num_modes)
+            scores = []
+            for index, row in enumerate(energies):
+                scores.append({
+                    "pose": index + 1,
+                    "vina_score_kcal_mol": round(float(row[0]), 3),
+                })
+        except Exception as exc:
+            logger.exception("Vina docking failed")
+            raise HTTPException(status_code=422, detail=f"AutoDock Vina could not complete docking: {str(exc)[:500]}")
+    if not scores:
+        raise HTTPException(status_code=500, detail="Vina returned no docking poses.")
+    return {
+        "status": "completed",
+        "engine": "AutoDock Vina",
+        "scoring_function": "vina",
+        "best_pose": scores[0],
+        "poses": scores,
+        "interpretation": (
+            "Vina scoring-function estimate for this prepared receptor/ligand and search box. "
+            "It is not an experimental binding free energy, proof of binding, or clinical evidence."
+        ),
+        "preparation": "Input receptor and ligand supplied as prepared PDBQT; preparation provenance is caller-provided.",
+        "parameters": {
+            "exhaustiveness": request.exhaustiveness,
+            "num_modes": request.num_modes,
+            "cpu": request.cpu,
+            "center": [request.center_x, request.center_y, request.center_z],
+            "box_size": [request.size_x, request.size_y, request.size_z],
+        },
+        "timestamp": utc_now(),
+    }
+
 @app.get("/api/v1/verify/chsh")
 async def verify_chsh():
-    """
-    Deterministic Quantum Trust Handshake endpoint for EntangleGuard SDK.
-    Returns the immutable IBM Kingston attestation.
-    """
+    # Compatible route; it must never claim CONFIRMED without a real run record.
     return {
-        "S": QUANTUM_BADGE["chsh_s"],
-        "backend": "ibm_kingston",
-        "job_id": QUANTUM_BADGE["ibm_job_id"],
-        "status": "CONFIRMED",
-        "patent": QUANTUM_BADGE["patent"],
-        "hardware_verified": True,
-        "quantum_max": QUANTUM_BADGE["quantum_max"],
-        "classical_limit": QUANTUM_BADGE["classical_limit"],
-        "app": "moleculemind-backend",
-        "timestamp": datetime.now().isoformat()
+        "S": None,
+        "backend": None,
+        "job_id": None,
+        "status": "NOT_VERIFIED",
+        "patent": None,
+        "hardware_verified": False,
+        "quantum_max": 2.828427,
+        "classical_limit": 2.0,
+        "app": "tensora",
+        "message": "No live quantum hardware job result or independently checkable attestation is configured.",
+        "timestamp": utc_now(),
     }
 
-# ============================================================
-# MQOS APP STATUS — HEALTH CHECK FOR DASHBOARD
-# ============================================================
 @app.get("/api/v1/apps/moleculemind/status")
 async def app_status():
-    """
-    Health check endpoint for the MQOS Tererai dashboard.
-    """
     return {
-        "app": "moleculemind-backend",
+        "app": "tensora-backend",
         "status": "operational",
-        "version": "1.0.0",
-        "quantum_badge": f"CHSH S={QUANTUM_BADGE['chsh_s']:.2f}",
-        "patent": QUANTUM_BADGE["patent"],
-        "ibm_job_id": QUANTUM_BADGE["ibm_job_id"],
-        "timestamp": datetime.now().isoformat()
+        "version": APP_VERSION,
+        "rdkit_available": RDKIT_AVAILABLE,
+        "vina_available": VINA_AVAILABLE,
+        "quantum_verification": "NOT_CONFIGURED",
+        "mps_engine": "NOT_IMPLEMENTED",
+        "timestamp": utc_now(),
     }
 
-# ============================================================
-# RUN THE APP
-# ============================================================
+@app.post("/api/v1/research/chat", dependencies=[Depends(require_api_key)])
+async def research_chat(request: ResearchChatRequest):
+    gateway = os.getenv("MINDTECH_GATEWAY_URL", "").strip().rstrip("/")
+    if not gateway:
+        raise HTTPException(
+            status_code=503,
+            detail="MINDTECH_GATEWAY_URL is not configured. Set it to the MindTech Intelligence Gateway base URL.",
+        )
+    payload = {
+        "prompt": request.prompt,
+        "history": request.history[-12:],
+        "system_prompt": request.system_prompt or (
+            "You are Luvuno, the research assistant for TENSORA. "
+            "Separate established evidence, computational predictions, and hypotheses. "
+            "Never present docking scores as experimental binding energies or clinical advice."
+        ),
+    }
+    headers = {}
+    gateway_key = os.getenv("MINDTECH_GATEWAY_API_KEY", "").strip()
+    if gateway_key:
+        headers["X-API-Key"] = gateway_key
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(f"{gateway}/api/chat", json=payload, headers=headers)
+            response.raise_for_status()
+            return {"gateway": "MindTech Intelligence Gateway", "result": response.json()}
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=502, detail=f"MindTech Gateway returned HTTP {exc.response.status_code}.")
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="MindTech Intelligence Gateway could not be reached.")
+
 if __name__ == "__main__":
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", 8000)),
-        reload=False
-    )
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "10000")), reload=False)
