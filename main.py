@@ -1,20 +1,10 @@
 """
-TENSORA / MoleculeMind backend — v2.1.0 (honest-science stack, gateway-aligned).
+TENSORA / MoleculeMind backend — v2.2.0 (Phase 2: docking workbench + persistent ledger)
 
 Stack alignment:
 - Gateway: MindTech Intelligence Router v6.1 — POST /api/chat
-- Payload: {prompt, history:[{role,content}], system_prompt}
-- Response: {success, reply, provider, has_live_context, sources, telemetry}
-- telemetry.chsh_s is null; telemetry.quantum_status is "NOT_VERIFIED"
-
-Capabilities (live/measured):
-- RDKit: ligand validation, 2D SVG render, 3D ETKDG conformer
-- AutoDock Vina: docking (requires pre-prepared PDBQT)
-- RCSB PDB: protein metadata lookup
-
-Capabilities (not implemented / not configured):
-- MPS tensor network: not_implemented
-- Quantum hardware verification: not_configured
+- Ledger: hash-chained SQLite (TENSORA_LEDGER_DB; default /tmp/tensora_ledger.db)
+- Quantum verification: NOT_VERIFIED until a real hardware job record exists
 """
 from __future__ import annotations
 
@@ -23,6 +13,8 @@ import re
 import json
 import hashlib
 import logging
+import sqlite3
+import threading
 import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
@@ -53,16 +45,16 @@ except Exception:
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("tensora")
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 APP_NAME = "TENSORA Molecular Research API"
 UTC = timezone.utc
 
 app = FastAPI(
     title=APP_NAME,
     description=(
-        "Molecular research API with RDKit chemistry validation and optional "
-        "AutoDock Vina docking. Similarity, docking scores, and experimental "
-        "binding measurements are kept distinct. Quantum verification is "
+        "Molecular research API with RDKit chemistry validation, AutoDock Vina docking, "
+        "and a hash-chained attestation ledger. Similarity, docking scores, and "
+        "experimental binding measurements are kept distinct. Quantum verification is "
         "NOT_VERIFIED until a real hardware job record exists."
     ),
     version=APP_VERSION,
@@ -77,6 +69,96 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-API-Key"],
 )
 
+# ==============================================================================
+# Persistent hash-chained ledger (SQLite; Firestore-ready interface)
+# ==============================================================================
+LEDGER_DB_PATH = os.getenv("TENSORA_LEDGER_DB", "/tmp/tensora_ledger.db")
+_LEDGER_LOCK = threading.Lock()
+
+
+def _init_ledger():
+    with sqlite3.connect(LEDGER_DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS attestations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                prev_digest TEXT NOT NULL,
+                chain_digest TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            )
+        """)
+        conn.commit()
+
+
+_init_ledger()
+
+
+def _last_chain_digest(conn) -> str:
+    row = conn.execute("SELECT chain_digest FROM attestations ORDER BY id DESC LIMIT 1").fetchone()
+    return row[0] if row else "0" * 64
+
+
+def ledger_append(event_type: str, payload: dict, metadata: dict) -> dict:
+    payload_digest = sha256_digest(payload)
+    metadata_json = json.dumps(metadata, sort_keys=True, default=str)
+    ts = utc_now()
+    with _LEDGER_LOCK:
+        with sqlite3.connect(LEDGER_DB_PATH) as conn:
+            prev = _last_chain_digest(conn)
+            chain = hashlib.sha256(f"{prev}:{payload_digest}:{ts}".encode()).hexdigest()
+            conn.execute(
+                "INSERT INTO attestations (event_type, payload_digest, prev_digest, chain_digest, metadata_json, timestamp) VALUES (?,?,?,?,?,?)",
+                (event_type, payload_digest, prev, chain, metadata_json, ts),
+            )
+            conn.commit()
+            row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    return {
+        "id": row_id,
+        "event_type": event_type,
+        "payload_digest": payload_digest,
+        "prev_digest": prev,
+        "chain_digest": chain,
+        "metadata": metadata,
+        "timestamp": ts,
+    }
+
+
+def ledger_recent(limit: int = 25) -> list[dict]:
+    with sqlite3.connect(LEDGER_DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id, event_type, payload_digest, prev_digest, chain_digest, metadata_json, timestamp FROM attestations ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            "id": r[0], "event_type": r[1], "payload_digest": r[2],
+            "prev_digest": r[3], "chain_digest": r[4],
+            "metadata": json.loads(r[5]), "timestamp": r[6],
+        })
+    return out
+
+
+def ledger_merkle_root() -> dict:
+    with sqlite3.connect(LEDGER_DB_PATH) as conn:
+        rows = conn.execute("SELECT chain_digest FROM attestations ORDER BY id ASC").fetchall()
+    leaves = [r[0] for r in rows]
+    if not leaves:
+        return {"count": 0, "merkle_root": "0" * 64}
+    level = leaves[:]
+    while len(level) > 1:
+        if len(level) % 2:
+            level.append(level[-1])
+        level = [hashlib.sha256((level[i] + level[i+1]).encode()).hexdigest()
+                 for i in range(0, len(level), 2)]
+    return {"count": len(leaves), "merkle_root": level[0]}
+
+
+# ==============================================================================
+# Drug library
+# ==============================================================================
 DRUG_LIBRARY = [
     {"name": "Aspirin", "smiles": "CC(=O)OC1=CC=CC=C1C(=O)O"},
     {"name": "Metformin", "smiles": "CN(C)C(=N)N=C(N)N"},
@@ -99,6 +181,9 @@ DRUG_LIBRARY = [
 ]
 
 
+# ==============================================================================
+# Models
+# ==============================================================================
 class LegacyPredictRequest(BaseModel):
     target_smiles: str = Field(min_length=1, max_length=20000)
     drug_smiles: str = Field(min_length=1, max_length=20000)
@@ -134,6 +219,17 @@ class DockingRequest(BaseModel):
     cpu: int = Field(default=1, ge=1, le=8)
 
 
+class PrepareRequest(BaseModel):
+    ligand_smiles: str = Field(min_length=1, max_length=20000)
+    receptor_pdb_id: Optional[str] = None
+
+
+class InteractionRequest(BaseModel):
+    receptor_pdbqt: str = Field(min_length=100)
+    ligand_pdbqt: str = Field(min_length=30)
+    pose_index: int = Field(default=1, ge=1, le=20)
+
+
 class ChatMessage(BaseModel):
     role: str
     content: str
@@ -145,8 +241,15 @@ class ResearchChatRequest(BaseModel):
     system_prompt: Optional[str] = None
 
 
+# ==============================================================================
+# Helpers
+# ==============================================================================
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def sha256_digest(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 async def require_api_key(x_api_key: Optional[str] = Header(default=None)):
@@ -200,10 +303,56 @@ def fingerprint_similarity(smiles_a: str, smiles_b: str) -> float:
     return float(DataStructs.TanimotoSimilarity(fp_a, fp_b))
 
 
-def sha256_digest(payload: dict) -> str:
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+def _molblock_to_pdbqt(mol) -> str:
+    """Small PDBQT writer for docking. Not a full Meeko replacement."""
+    lines = []
+    conf = mol.GetConformer()
+    for atom in mol.GetAtoms():
+        pos = conf.GetAtomPosition(atom.GetIdx())
+        elem = atom.GetSymbol()
+        lines.append(
+            f"ATOM  {atom.GetIdx()+1:5d} {elem:<2s} LIG L   1    "
+            f"{pos.x:8.3f}{pos.y:8.3f}{pos.z:8.3f}  1.00  0.00    {0.0:6.3f} {elem}"
+        )
+    lines.append("END")
+    return "\n".join(lines)
 
 
+def _suggest_box_from_pdb(pdb_text: str) -> dict:
+    xs, ys, zs = [], [], []
+    for line in pdb_text.splitlines():
+        if line.startswith("ATOM") or line.startswith("HETATM"):
+            try:
+                xs.append(float(line[30:38])); ys.append(float(line[38:46])); zs.append(float(line[46:54]))
+            except ValueError:
+                continue
+    if not xs:
+        return {"center": [0, 0, 0], "size": [30, 30, 30]}
+    cx, cy, cz = sum(xs)/len(xs), sum(ys)/len(ys), sum(zs)/len(zs)
+    span = max(max(xs)-min(xs), max(ys)-min(ys), max(zs)-min(zs))
+    box = max(20.0, min(60.0, span + 10.0))
+    return {"center": [round(cx, 2), round(cy, 2), round(cz, 2)], "size": [box, box, box]}
+
+
+def _parse_pdbqt_atoms(pdbqt: str) -> list[dict]:
+    atoms = []
+    for line in pdbqt.splitlines():
+        if line.startswith("ATOM") or line.startswith("HETATM"):
+            try:
+                atoms.append({
+                    "x": float(line[30:38]),
+                    "y": float(line[38:46]),
+                    "z": float(line[46:54]),
+                    "elem": line[77:79].strip() or line[12:14].strip(),
+                })
+            except Exception:
+                continue
+    return atoms
+
+
+# ==============================================================================
+# Endpoints
+# ==============================================================================
 @app.get("/")
 async def root():
     return {
@@ -219,7 +368,9 @@ async def root():
         "honesty_tiers": {
             "LIVE_MEASURED": ["/health", "/api/library", "/api/predict", "/api/v1/chemistry/ligand",
                               "/api/v1/chemistry/render", "/api/v1/chemistry/conformer",
-                              "/api/v1/proteins/{pdb_id}", "/api/v1/docking"],
+                              "/api/v1/proteins/{pdb_id}", "/api/v1/docking",
+                              "/api/v1/docking/prepare", "/api/v1/docking/interactions",
+                              "/api/v1/ledger/recent", "/api/v1/ledger/merkle"],
             "LIVE_GATEWAY": ["/api/v1/research/chat"],
             "NOT_VERIFIED": ["/api/quantum/status", "/api/v1/verify/chsh"],
             "NOT_IMPLEMENTED": ["mps_tensor_network"],
@@ -227,8 +378,10 @@ async def root():
         "legacy_endpoints": ["/health", "/api/quantum/status", "/api/library", "/api/predict"],
         "v1_endpoints": [
             "/api/v1/chemistry/ligand", "/api/v1/chemistry/render", "/api/v1/chemistry/conformer",
-            "/api/v1/proteins/{pdb_id}", "/api/v1/docking", "/api/v1/verify/chsh",
+            "/api/v1/proteins/{pdb_id}", "/api/v1/docking", "/api/v1/docking/prepare",
+            "/api/v1/docking/interactions", "/api/v1/verify/chsh",
             "/api/v1/apps/moleculemind/status", "/api/v1/research/chat",
+            "/api/v1/ledger/recent", "/api/v1/ledger/merkle",
         ],
         "timestamp": utc_now(),
     }
@@ -241,6 +394,7 @@ async def health():
         "version": APP_VERSION,
         "rdkit_available": RDKIT_AVAILABLE,
         "vina_available": VINA_AVAILABLE,
+        "ledger": ledger_merkle_root(),
         "timestamp": utc_now(),
     }
 
@@ -268,6 +422,11 @@ async def get_library():
 @app.post("/api/predict", dependencies=[Depends(require_api_key)])
 async def legacy_predict(request: LegacyPredictRequest):
     similarity = fingerprint_similarity(request.target_smiles, request.drug_smiles)
+    rec = ledger_append(
+        "similarity_predict",
+        {"target_smiles": request.target_smiles, "drug_smiles": request.drug_smiles, "similarity": round(similarity, 4)},
+        {"method": "Morgan-Tanimoto"},
+    )
     return {
         "target_smiles": request.target_smiles,
         "drug_smiles": request.drug_smiles,
@@ -290,6 +449,7 @@ async def legacy_predict(request: LegacyPredictRequest):
             "mps_overlap": "Legacy field name; value is chemical fingerprint similarity.",
             "binding_energy": "Always null unless a scientifically valid energy calculation is added.",
         },
+        "attestation": {"ledger_id": rec["id"], "chain_digest": rec["chain_digest"], "prev_digest": rec["prev_digest"], "timestamp": rec["timestamp"]},
         "timestamp": utc_now(),
     }
 
@@ -301,8 +461,12 @@ async def validate_ligand(request: LigandRequest):
 
 @app.post("/api/v1/chemistry/render", dependencies=[Depends(require_api_key)])
 async def render_2d(request: RenderRequest):
+    """RDKit 2D SVG with transparent background + dark-mode palette."""
     mol = parse_smiles(request.smiles)
     drawer = rdMolDraw2D.MolDraw2DSVG(request.width, request.height)
+    opts = drawer.drawOptions()
+    opts.setBackgroundColour((0, 0, 0, 0))
+    opts.updateAtomPalette({6: (0.0, 0.85, 0.95), 7: (0.55, 0.35, 0.95), 8: (0.95, 0.3, 0.45), 16: (1.0, 0.85, 0.4)})
     rdMolDraw2D.PrepareAndDrawMolecule(drawer, mol)
     drawer.FinishDrawing()
     return Response(content=drawer.GetDrawingText(), media_type="image/svg+xml")
@@ -357,6 +521,83 @@ async def get_protein_record(pdb_id: str):
     }
 
 
+@app.post("/api/v1/docking/prepare", dependencies=[Depends(require_api_key)])
+async def prepare_docking(request: PrepareRequest):
+    if not RDKIT_AVAILABLE:
+        raise HTTPException(503, "RDKit unavailable.")
+    mol = Chem.MolFromSmiles(request.ligand_smiles)
+    if mol is None:
+        raise HTTPException(422, "Invalid ligand SMILES.")
+    mol = Chem.AddHs(mol)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = 0xC0FFEE
+    if AllChem.EmbedMolecule(mol, params) != 0:
+        raise HTTPException(422, "RDKit could not embed a 3D conformer.")
+    try:
+        AllChem.MMFFOptimizeMolecule(mol)
+    except Exception:
+        logger.warning("MMFF skipped during prepare")
+    pdbqt_ligand = _molblock_to_pdbqt(mol)
+
+    receptor_meta = None
+    suggested_box = None
+    if request.receptor_pdb_id:
+        pdb_id = request.receptor_pdb_id.strip().upper()
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                r = await client.get(f"https://files.rcsb.org/download/{pdb_id}.pdb")
+                if r.status_code == 200:
+                    receptor_meta = {"pdb_id": pdb_id, "pdb_download_url": f"https://files.rcsb.org/download/{pdb_id}.pdb"}
+                    suggested_box = _suggest_box_from_pdb(r.text)
+        except Exception as e:
+            logger.warning("PDB fetch failed: %s", e)
+
+    rec = ledger_append(
+        "docking_prepare",
+        {"ligand_smiles": request.ligand_smiles, "receptor_pdb_id": request.receptor_pdb_id},
+        {"conformer": "ETKDGv3+MMFF", "box": suggested_box},
+    )
+    return {
+        "status": "prepared",
+        "ligand_pdbqt": pdbqt_ligand,
+        "receptor": receptor_meta,
+        "suggested_box": suggested_box,
+        "attestation_id": rec["id"],
+        "chain_digest": rec["chain_digest"],
+        "timestamp": utc_now(),
+    }
+
+
+@app.post("/api/v1/docking/interactions", dependencies=[Depends(require_api_key)])
+async def docking_interactions(request: InteractionRequest):
+    rec_atoms = _parse_pdbqt_atoms(request.receptor_pdbqt)
+    lig_atoms = _parse_pdbqt_atoms(request.ligand_pdbqt)
+    if not rec_atoms or not lig_atoms:
+        raise HTTPException(422, "Could not parse receptor or ligand PDBQT atoms.")
+    hbonds, hydrophobic = [], []
+    for i, a in enumerate(lig_atoms):
+        for j, b in enumerate(rec_atoms):
+            d = ((a["x"]-b["x"])**2 + (a["y"]-b["y"])**2 + (a["z"]-b["z"])**2) ** 0.5
+            if a["elem"] in ("N", "O") and b["elem"] in ("N", "O") and d <= 3.6:
+                hbonds.append({"lig_idx": i, "rec_idx": j, "distance": round(d, 2)})
+            elif a["elem"] == "C" and b["elem"] == "C" and d <= 4.0:
+                hydrophobic.append({"lig_idx": i, "rec_idx": j, "distance": round(d, 2)})
+    rec = ledger_append(
+        "docking_interactions",
+        {"receptor_len": len(rec_atoms), "ligand_len": len(lig_atoms)},
+        {"hbonds": len(hbonds), "hydrophobic": len(hydrophobic)},
+    )
+    return {
+        "status": "completed",
+        "hbonds": hbonds[:200],
+        "hydrophobic": hydrophobic[:200],
+        "counts": {"hbonds": len(hbonds), "hydrophobic": len(hydrophobic)},
+        "attestation_id": rec["id"],
+        "chain_digest": rec["chain_digest"],
+        "timestamp": utc_now(),
+    }
+
+
 @app.post("/api/v1/docking", dependencies=[Depends(require_api_key)])
 async def run_docking(request: DockingRequest):
     if not VINA_AVAILABLE:
@@ -384,6 +625,11 @@ async def run_docking(request: DockingRequest):
             raise HTTPException(status_code=422, detail=f"AutoDock Vina could not complete docking: {str(exc)[:500]}")
     if not scores:
         raise HTTPException(status_code=500, detail="Vina returned no docking poses.")
+    rec = ledger_append(
+        "docking_run",
+        {"best_pose": scores[0], "num_poses": len(scores)},
+        {"engine": "AutoDock Vina", "exhaustiveness": request.exhaustiveness},
+    )
     return {
         "status": "completed",
         "engine": "AutoDock Vina",
@@ -402,6 +648,7 @@ async def run_docking(request: DockingRequest):
             "center": [request.center_x, request.center_y, request.center_z],
             "box_size": [request.size_x, request.size_y, request.size_z],
         },
+        "attestation": {"ledger_id": rec["id"], "chain_digest": rec["chain_digest"], "prev_digest": rec["prev_digest"], "timestamp": rec["timestamp"]},
         "timestamp": utc_now(),
     }
 
@@ -433,6 +680,7 @@ async def app_status():
         "vina_available": VINA_AVAILABLE,
         "quantum_verification": "NOT_CONFIGURED",
         "mps_engine": "NOT_IMPLEMENTED",
+        "ledger": ledger_merkle_root(),
         "timestamp": utc_now(),
     }
 
@@ -466,19 +714,37 @@ async def research_chat(request: ResearchChatRequest):
         raise HTTPException(status_code=502, detail="MindTech Intelligence Gateway could not be reached.")
 
     telemetry = body.get("telemetry", {}) or {}
+    rec = ledger_append(
+        "research_chat",
+        {"prompt": request.prompt, "history_turns": len(request.history)},
+        {"provider": body.get("provider"), "quantum_status": telemetry.get("quantum_status", "NOT_VERIFIED")},
+    )
     attestation = {
-        "prompt_digest": sha256_digest({"prompt": request.prompt}),
+        "ledger_id": rec["id"],
+        "prompt_digest": rec["payload_digest"],
+        "chain_digest": rec["chain_digest"],
+        "prev_digest": rec["prev_digest"],
         "history_turns": len(request.history),
         "gateway_reply_digest": sha256_digest({"reply": body.get("reply", "")}),
         "quantum_status": telemetry.get("quantum_status", "NOT_VERIFIED"),
         "chsh_s": telemetry.get("chsh_s", None),
-        "timestamp": utc_now(),
+        "timestamp": rec["timestamp"],
     }
     return {
         "gateway": "MindTech Intelligence Router v6.1",
         "result": body,
         "attestation": attestation,
     }
+
+
+@app.get("/api/v1/ledger/recent")
+async def ledger_recent_endpoint(limit: int = 25):
+    return {"records": ledger_recent(min(limit, 500))}
+
+
+@app.get("/api/v1/ledger/merkle")
+async def ledger_merkle_endpoint():
+    return ledger_merkle_root()
 
 
 if __name__ == "__main__":
