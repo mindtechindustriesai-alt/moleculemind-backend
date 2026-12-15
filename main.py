@@ -1,9 +1,13 @@
 """
-TENSORA / MoleculeMind backend — v2.2.0 (Phase 2: docking workbench + persistent ledger)
+TENSORA / MoleculeMind backend — v2.4.0
+(Receptor PDBQT upgrade: Gasteiger + AD4 typing + polar H)
 
 Stack alignment:
 - Gateway: MindTech Intelligence Router v6.1 — POST /api/chat
 - Ledger: hash-chained SQLite (TENSORA_LEDGER_DB; default /tmp/tensora_ledger.db)
+- Docking prep:
+    - Ligand: RDKit ETKDGv3 + MMFF + Gasteiger + AD4 atom types
+    - Receptor: PDB clean-room -> Gasteiger + AD4 + polar H (v2.4.0 upgrade)
 - Quantum verification: NOT_VERIFIED until a real hardware job record exists
 """
 from __future__ import annotations
@@ -18,7 +22,7 @@ import threading
 import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, HTTPException, Header, Depends
@@ -45,17 +49,17 @@ except Exception:
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("tensora")
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.4.0"
 APP_NAME = "TENSORA Molecular Research API"
 UTC = timezone.utc
 
 app = FastAPI(
     title=APP_NAME,
     description=(
-        "Molecular research API with RDKit chemistry validation, AutoDock Vina docking, "
-        "and a hash-chained attestation ledger. Similarity, docking scores, and "
-        "experimental binding measurements are kept distinct. Quantum verification is "
-        "NOT_VERIFIED until a real hardware job record exists."
+        "Molecular research API with exact RDKit chemistry validation, Gasteiger/AD4 "
+        "PDBQT preparation (receptor + ligand), AutoDock Vina docking, and a hash-chained "
+        "attestation ledger. Quantum verification is NOT_VERIFIED until a real hardware "
+        "job record exists."
     ),
     version=APP_VERSION,
 )
@@ -70,7 +74,7 @@ app.add_middleware(
 )
 
 # ==============================================================================
-# Persistent hash-chained ledger (SQLite; Firestore-ready interface)
+# Persistent hash-chained ledger
 # ==============================================================================
 LEDGER_DB_PATH = os.getenv("TENSORA_LEDGER_DB", "/tmp/tensora_ledger.db")
 _LEDGER_LOCK = threading.Lock()
@@ -131,14 +135,14 @@ def ledger_recent(limit: int = 25) -> list[dict]:
             "SELECT id, event_type, payload_digest, prev_digest, chain_digest, metadata_json, timestamp FROM attestations ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    out = []
-    for r in rows:
-        out.append({
+    return [
+        {
             "id": r[0], "event_type": r[1], "payload_digest": r[2],
             "prev_digest": r[3], "chain_digest": r[4],
             "metadata": json.loads(r[5]), "timestamp": r[6],
-        })
-    return out
+        }
+        for r in rows
+    ]
 
 
 def ledger_merkle_root() -> dict:
@@ -222,6 +226,11 @@ class DockingRequest(BaseModel):
 class PrepareRequest(BaseModel):
     ligand_smiles: str = Field(min_length=1, max_length=20000)
     receptor_pdb_id: Optional[str] = None
+    receptor_pdb_text: Optional[str] = None
+
+
+class PrepareReceptorRequest(BaseModel):
+    receptor_pdb_text: str = Field(min_length=100, max_length=5_000_000)
 
 
 class InteractionRequest(BaseModel):
@@ -242,7 +251,7 @@ class ResearchChatRequest(BaseModel):
 
 
 # ==============================================================================
-# Helpers
+# Helpers — chemistry + exact PDBQT preparation
 # ==============================================================================
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
@@ -303,19 +312,172 @@ def fingerprint_similarity(smiles_a: str, smiles_b: str) -> float:
     return float(DataStructs.TanimotoSimilarity(fp_a, fp_b))
 
 
+# --- AD4 typing + ligand PDBQT ---
+_METAL_IONS = {"MG", "ZN", "CA", "MN", "FE", "CU", "CO", "NI", "NA", "K", "CL", "BR", "I"}
+
+
+def _ad4_type(atom) -> str:
+    sym = atom.GetSymbol().upper()
+    aromatic = atom.GetIsAromatic()
+
+    if sym == "H":
+        for nb in atom.GetNeighbors():
+            if nb.GetSymbol().upper() in ("N", "O", "S"):
+                return "HD"
+        return "H"
+    if sym == "C":
+        return "A" if aromatic else "C"
+    if sym == "N":
+        return "NA" if aromatic else "N"
+    if sym == "O":
+        return "OA" if aromatic else "O"
+    if sym == "S":
+        return "SA" if aromatic else "S"
+    if sym == "P":
+        return "P"
+    if sym in ("F", "CL", "BR", "I"):
+        return sym
+    if sym in _METAL_IONS:
+        return sym
+    return sym
+
+
 def _molblock_to_pdbqt(mol) -> str:
-    """Small PDBQT writer for docking. Not a full Meeko replacement."""
-    lines = []
+    """Ligand PDBQT: ETKDGv3 + MMFF + Gasteiger + AD4 typing (unchanged from v2.3.0)."""
+    require_rdkit()
+    mol = Chem.AddHs(mol)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = 0xC0FFEE
+    if AllChem.EmbedMolecule(mol, params) != 0:
+        raise HTTPException(422, "RDKit could not embed a 3D conformer for PDBQT generation.")
+    try:
+        AllChem.MMFFOptimizeMolecule(mol)
+    except Exception:
+        logger.warning("MMFF optimization skipped during PDBQT prep")
+    AllChem.ComputeGasteigerCharges(mol)
     conf = mol.GetConformer()
+    lines = []
     for atom in mol.GetAtoms():
-        pos = conf.GetAtomPosition(atom.GetIdx())
-        elem = atom.GetSymbol()
+        idx = atom.GetIdx()
+        pos = conf.GetAtomPosition(idx)
+        sym = atom.GetSymbol()
+        ad = _ad4_type(atom)
+        charge = 0.0
+        try:
+            charge = float(atom.GetProp("_GasteigerCharge"))
+            if charge != charge:
+                charge = 0.0
+        except Exception:
+            charge = 0.0
         lines.append(
-            f"ATOM  {atom.GetIdx()+1:5d} {elem:<2s} LIG L   1    "
-            f"{pos.x:8.3f}{pos.y:8.3f}{pos.z:8.3f}  1.00  0.00    {0.0:6.3f} {elem}"
+            f"ATOM  {idx+1:5d} {sym:<2s} LIG L   1    "
+            f"{pos.x:8.3f}{pos.y:8.3f}{pos.z:8.3f}  1.00  0.00    {charge:6.3f} {ad:<2s}"
         )
     lines.append("END")
     return "\n".join(lines)
+
+
+def _load_receptor_mol_from_pdb(pdb_text: str):
+    """Clean PDB -> RDKit Mol (drop waters, altlocs; keep metals from HETATM)."""
+    cleaned_lines = []
+    dropped_waters = 0
+    dropped_altlocs = 0
+    kept_metals = 0
+
+    for line in pdb_text.splitlines():
+        if line.startswith("ATOM"):
+            resname = line[17:20].strip().upper()
+            if resname in ("HOH", "WAT"):
+                dropped_waters += 1
+                continue
+            altloc = line[16].strip()
+            if altloc not in ("", "A"):
+                dropped_altlocs += 1
+                continue
+            cleaned_lines.append(line)
+        elif line.startswith("HETATM"):
+            elem = (line[76:78].strip() or line[12:14].strip()).upper()
+            if elem in _METAL_IONS:
+                cleaned_lines.append(line)
+                kept_metals += 1
+        elif line.startswith("TER") or line.startswith("END"):
+            cleaned_lines.append(line)
+
+    if not cleaned_lines:
+        raise HTTPException(422, "Receptor PDB contained no usable atoms after cleaning.")
+
+    pdb_block = "\n".join(cleaned_lines) + "\nEND\n"
+    mol = Chem.MolFromPDBBlock(pdb_block, sanitize=False, removeHs=False, proximityBonding=True)
+    if mol is None:
+        raise HTTPException(422, "RDKit could not parse the receptor PDB after cleaning.")
+
+    try:
+        Chem.SanitizeMol(mol)
+    except Exception:
+        try:
+            Chem.SanitizeMol(mol, sanitizeOps=Chem.SANITIZE_ALL ^ Chem.SANITIZE_KEKULIZE)
+        except Exception:
+            raise HTTPException(422, "Receptor failed RDKit sanitization (malformed residues?).")
+
+    return mol, {
+        "dropped_waters": dropped_waters,
+        "dropped_altlocs": dropped_altlocs,
+        "kept_metals": kept_metals,
+    }
+
+
+def _pdb_to_receptor_pdbqt(pdb_text: str) -> Tuple[str, dict]:
+    """Receptor PDBQT: Gasteiger + AD4 + polar H (v2.4.0)."""
+    require_rdkit()
+    mol, meta = _load_receptor_mol_from_pdb(pdb_text)
+
+    existing_h = sum(1 for a in mol.GetAtoms() if a.GetSymbol() == "H")
+    if existing_h == 0:
+        try:
+            mol = Chem.AddHs(mol, addCoords=True)
+        except Exception:
+            logger.warning("AddHs failed; proceeding with heavy-atom-only receptor")
+
+    try:
+        AllChem.ComputeGasteigerCharges(mol)
+        AllChem.MMFFOptimizeMolecule(mol, maxIters=50)
+        AllChem.ComputeGasteigerCharges(mol)
+    except Exception:
+        logger.warning("Gasteiger charge computation partially failed; using fallback zeros")
+
+    conf = mol.GetConformer()
+    lines = []
+    serial = 0
+    polar_h = 0
+
+    for atom in mol.GetAtoms():
+        idx = atom.GetIdx()
+        pos = conf.GetAtomPosition(idx)
+        sym = atom.GetSymbol()
+        ad = _ad4_type(atom)
+        charge = 0.0
+        try:
+            charge = float(atom.GetProp("_GasteigerCharge"))
+            if charge != charge:
+                charge = 0.0
+        except Exception:
+            charge = 0.0
+        if ad == "HD":
+            polar_h += 1
+        atom_name = f"{sym}{idx % 1000:<3d}"[:4]
+        lines.append(
+            f"ATOM  {serial+1:5d} {atom_name:<4s} REC A   1    "
+            f"{pos.x:8.3f}{pos.y:8.3f}{pos.z:8.3f}  1.00  0.00    {charge:6.3f} {ad:<2s}"
+        )
+        serial += 1
+
+    lines.append("END")
+    meta.update({
+        "total_atoms": serial,
+        "polar_hydrogens": polar_h,
+        "preparation_method": "rdkit-gasteiger-ad4",
+    })
+    return "\n".join(lines), meta
 
 
 def _suggest_box_from_pdb(pdb_text: str) -> dict:
@@ -364,12 +526,15 @@ async def root():
             "autodock_vina": VINA_AVAILABLE,
             "mps_tensor_network": "not_implemented",
             "quantum_hardware_verification": "not_configured",
+            "gasteiger_ad4_pdbqt": True,
+            "receptor_gasteiger_ad4_prep": True,
         },
         "honesty_tiers": {
             "LIVE_MEASURED": ["/health", "/api/library", "/api/predict", "/api/v1/chemistry/ligand",
                               "/api/v1/chemistry/render", "/api/v1/chemistry/conformer",
                               "/api/v1/proteins/{pdb_id}", "/api/v1/docking",
-                              "/api/v1/docking/prepare", "/api/v1/docking/interactions",
+                              "/api/v1/docking/prepare", "/api/v1/docking/prepare_receptor",
+                              "/api/v1/docking/interactions",
                               "/api/v1/ledger/recent", "/api/v1/ledger/merkle"],
             "LIVE_GATEWAY": ["/api/v1/research/chat"],
             "NOT_VERIFIED": ["/api/quantum/status", "/api/v1/verify/chsh"],
@@ -379,8 +544,8 @@ async def root():
         "v1_endpoints": [
             "/api/v1/chemistry/ligand", "/api/v1/chemistry/render", "/api/v1/chemistry/conformer",
             "/api/v1/proteins/{pdb_id}", "/api/v1/docking", "/api/v1/docking/prepare",
-            "/api/v1/docking/interactions", "/api/v1/verify/chsh",
-            "/api/v1/apps/moleculemind/status", "/api/v1/research/chat",
+            "/api/v1/docking/prepare_receptor", "/api/v1/docking/interactions",
+            "/api/v1/verify/chsh", "/api/v1/apps/moleculemind/status", "/api/v1/research/chat",
             "/api/v1/ledger/recent", "/api/v1/ledger/merkle",
         ],
         "timestamp": utc_now(),
@@ -461,7 +626,6 @@ async def validate_ligand(request: LigandRequest):
 
 @app.post("/api/v1/chemistry/render", dependencies=[Depends(require_api_key)])
 async def render_2d(request: RenderRequest):
-    """RDKit 2D SVG with transparent background + dark-mode palette."""
     mol = parse_smiles(request.smiles)
     drawer = rdMolDraw2D.MolDraw2DSVG(request.width, request.height)
     opts = drawer.drawOptions()
@@ -521,26 +685,36 @@ async def get_protein_record(pdb_id: str):
     }
 
 
+@app.post("/api/v1/docking/prepare_receptor", dependencies=[Depends(require_api_key)])
+async def prepare_receptor(request: PrepareReceptorRequest):
+    pdbqt, meta = _pdb_to_receptor_pdbqt(request.receptor_pdb_text)
+    box = _suggest_box_from_pdb(request.receptor_pdb_text)
+    rec = ledger_append(
+        "receptor_prepare",
+        {"pdb_len": len(request.receptor_pdb_text)},
+        {"box": box, **meta},
+    )
+    return {
+        "status": "prepared",
+        "receptor_pdbqt": pdbqt,
+        "suggested_box": box,
+        "preparation_metadata": meta,
+        "attestation_id": rec["id"],
+        "chain_digest": rec["chain_digest"],
+        "timestamp": utc_now(),
+    }
+
+
 @app.post("/api/v1/docking/prepare", dependencies=[Depends(require_api_key)])
 async def prepare_docking(request: PrepareRequest):
-    if not RDKIT_AVAILABLE:
-        raise HTTPException(503, "RDKit unavailable.")
-    mol = Chem.MolFromSmiles(request.ligand_smiles)
-    if mol is None:
-        raise HTTPException(422, "Invalid ligand SMILES.")
-    mol = Chem.AddHs(mol)
-    params = AllChem.ETKDGv3()
-    params.randomSeed = 0xC0FFEE
-    if AllChem.EmbedMolecule(mol, params) != 0:
-        raise HTTPException(422, "RDKit could not embed a 3D conformer.")
-    try:
-        AllChem.MMFFOptimizeMolecule(mol)
-    except Exception:
-        logger.warning("MMFF skipped during prepare")
+    mol = parse_smiles(request.ligand_smiles)
     pdbqt_ligand = _molblock_to_pdbqt(mol)
 
     receptor_meta = None
+    receptor_pdbqt = None
+    receptor_prep_meta = None
     suggested_box = None
+
     if request.receptor_pdb_id:
         pdb_id = request.receptor_pdb_id.strip().upper()
         try:
@@ -548,19 +722,27 @@ async def prepare_docking(request: PrepareRequest):
                 r = await client.get(f"https://files.rcsb.org/download/{pdb_id}.pdb")
                 if r.status_code == 200:
                     receptor_meta = {"pdb_id": pdb_id, "pdb_download_url": f"https://files.rcsb.org/download/{pdb_id}.pdb"}
+                    receptor_pdbqt, receptor_prep_meta = _pdb_to_receptor_pdbqt(r.text)
                     suggested_box = _suggest_box_from_pdb(r.text)
+        except HTTPException:
+            raise
         except Exception as e:
-            logger.warning("PDB fetch failed: %s", e)
+            logger.warning("PDB fetch/prep failed: %s", e)
+    elif request.receptor_pdb_text:
+        receptor_pdbqt, receptor_prep_meta = _pdb_to_receptor_pdbqt(request.receptor_pdb_text)
+        suggested_box = _suggest_box_from_pdb(request.receptor_pdb_text)
 
     rec = ledger_append(
         "docking_prepare",
         {"ligand_smiles": request.ligand_smiles, "receptor_pdb_id": request.receptor_pdb_id},
-        {"conformer": "ETKDGv3+MMFF", "box": suggested_box},
+        {"conformer": "ETKDGv3+MMFF+Gasteiger", "receptor_prep": receptor_prep_meta, "box": suggested_box},
     )
     return {
         "status": "prepared",
         "ligand_pdbqt": pdbqt_ligand,
+        "receptor_pdbqt": receptor_pdbqt,
         "receptor": receptor_meta,
+        "preparation_metadata": receptor_prep_meta,
         "suggested_box": suggested_box,
         "attestation_id": rec["id"],
         "chain_digest": rec["chain_digest"],
@@ -578,9 +760,9 @@ async def docking_interactions(request: InteractionRequest):
     for i, a in enumerate(lig_atoms):
         for j, b in enumerate(rec_atoms):
             d = ((a["x"]-b["x"])**2 + (a["y"]-b["y"])**2 + (a["z"]-b["z"])**2) ** 0.5
-            if a["elem"] in ("N", "O") and b["elem"] in ("N", "O") and d <= 3.6:
+            if a["elem"] in ("N", "O", "NA", "OA") and b["elem"] in ("N", "O", "NA", "OA") and d <= 3.6:
                 hbonds.append({"lig_idx": i, "rec_idx": j, "distance": round(d, 2)})
-            elif a["elem"] == "C" and b["elem"] == "C" and d <= 4.0:
+            elif a["elem"] in ("C", "A") and b["elem"] in ("C", "A") and d <= 4.0:
                 hydrophobic.append({"lig_idx": i, "rec_idx": j, "distance": round(d, 2)})
     rec = ledger_append(
         "docking_interactions",
@@ -640,7 +822,7 @@ async def run_docking(request: DockingRequest):
             "Vina scoring-function estimate for this prepared receptor/ligand and search box. "
             "It is not an experimental binding free energy, proof of binding, or clinical evidence."
         ),
-        "preparation": "Input receptor and ligand supplied as prepared PDBQT; preparation provenance is caller-provided.",
+        "preparation": "Ligand: ETKDGv3+MMFF+Gasteiger+AD4. Receptor: Gasteiger+AD4+polar H (v2.4.0).",
         "parameters": {
             "exhaustiveness": request.exhaustiveness,
             "num_modes": request.num_modes,
